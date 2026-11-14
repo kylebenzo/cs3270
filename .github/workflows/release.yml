@@ -1,0 +1,97 @@
+# Creates a release: Actions -> Release -> Run workflow.
+#
+# The version is the UTC time the run starts: YEAR.MONTH.DAY.HHMM (e.g. 2026.11.14.1435), so there is
+# nothing to type. The workflow tests and packs that version, pushes it to nuget.org with Trusted Publishing
+# (no stored API key), then publishes a GitHub release + tag vVERSION with generated notes and the packages
+# attached.
+#
+# nuget.org Trusted Publishing policy: owner "kylebenzo", repository "cs3270",
+# workflow file "release.yml", environment "release".
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Mark the GitHub release as a pre-release
+        type: boolean
+        default: false
+
+# Never run two releases at once.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Only release from the default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # create the tag and GitHub release
+      id-token: write # request the OIDC token nuget.org exchanges for a temporary API key
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history and tags, for the release notes
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Compute version from timestamp
+        id: version
+        shell: bash
+        run: |
+          # One date call so the parts cannot straddle a minute boundary; 10# strips leading zeros
+          # (NuGet and SemVer reject them).
+          read -r y m d hm <<<"$(date -u +'%Y %m %d %H%M')"
+          version="$((10#$y)).$((10#$m)).$((10#$d)).$((10#$hm))"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::Tag v$version already exists (two releases in the same minute). Re-run in a minute."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing version $version" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test
+        run: dotnet test -c Release
+
+      - name: Pack
+        run: dotnet pack src/Cs3270 -c Release -o out -p:Version=${{ steps.version.outputs.version }}
+
+      # Drafts do not create the tag yet, so a failed NuGet push leaves no tag behind.
+      - name: Create draft GitHub release
+        run: >
+          gh release create "v${{ steps.version.outputs.version }}"
+          --draft
+          --target "$GITHUB_SHA"
+          --title "v${{ steps.version.outputs.version }}"
+          --generate-notes
+          ${{ inputs.prerelease && '--prerelease' || '' }}
+          out/*.nupkg out/*.snupkg
+
+      # Requested just before the push: the temporary key is valid for one hour.
+      - name: NuGet login (OIDC -> temporary API key)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      # Pushes the .nupkg; the matching .snupkg symbols package next to it is pushed automatically.
+      - name: Push to nuget.org
+        run: >
+          dotnet nuget push "out/*.nupkg"
+          --api-key ${{ steps.login.outputs.NUGET_API_KEY }}
+          --source https://api.nuget.org/v3/index.json
+          --skip-duplicate
+
+      - name: Publish GitHub release (creates the tag)
+        run: gh release edit "v${{ steps.version.outputs.version }}" --draft=false
+
+      - name: Delete draft release on failure
+        if: failure()
+        run: gh release delete "v${{ steps.version.outputs.version }}" --yes || true
