@@ -1,4 +1,4 @@
-# Creates a release: Actions -> Release -> Run workflow.
+# Creates a release: Actions -> Release -> Run workflow. Runs started from other branches are skipped.
 #
 # The version is the UTC time the run starts: YEAR.MONTH.DAY.HHMM (e.g. 2026.11.14.1435), so there is
 # nothing to type. The workflow tests and packs that version, pushes it to nuget.org with Trusted Publishing
